@@ -1,0 +1,288 @@
+name: Build Minis Mod Kit IPA for TrollStore
+
+on:
+  workflow_dispatch:
+    inputs:
+      ios_version:
+        description: 'Minimum iOS version (for TrollStore compatibility)'
+        required: true
+        default: '15.0'
+        type: choice
+        options:
+          - '15.0'
+          - '16.0'
+          - '17.0'
+      build_config:
+        description: 'Build configuration'
+        required: true
+        default: 'Release'
+        type: choice
+        options:
+          - 'Debug'
+          - 'Release'
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  build:
+    name: Build IPA
+    runs-on: macos-14
+    timeout-minutes: 120
+    
+    env:
+      MIN_IOS_VERSION: ${{ github.event.inputs.ios_version }}
+      BUILD_CONFIG: ${{ github.event.inputs.build_config }}
+      DEVELOPER_DIR: /Applications/Xcode_15.4.app/Contents/Developer
+    
+    steps:
+      - name: Checkout OpenMinis
+        uses: actions/checkout@v4
+        with:
+          repository: OpenMinis/OpenMinis
+          path: OpenMinis
+          submodules: recursive
+      
+      - name: Checkout minis-mod-kit
+        uses: actions/checkout@v4
+        with:
+          repository: hangwing/minis-mod-kit
+          path: minis-mod-kit
+      
+      - name: Setup Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode_15.4.app/Contents/Developer
+          xcodebuild -version
+          xcrun -sdk iphoneos --version
+      
+      - name: Install dependencies
+        run: |
+          brew install ninja llvm libarchive pkg-config meson go
+          pip3 install meson
+      
+      - name: Integrate minis-mod-kit into OpenMinis
+        run: |
+          cd OpenMinis
+          python3 ../minis-mod-kit/build/integrate.py \
+            --upstream . \
+            --repo ../minis-mod-kit
+      
+      - name: Update MinimumOSVersion for TrollStore compatibility
+        run: |
+          cd OpenMinis
+          PLIST="src/ios/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :MinimumOSVersion $MIN_IOS_VERSION" "$PLIST"
+          echo "Updated MinimumOSVersion to $MIN_IOS_VERSION"
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$PLIST"
+      
+      - name: Build native dependencies (LAME)
+        run: |
+          cd OpenMinis
+          ./deps/build_lame.sh
+      
+      - name: Build native dependencies (FFmpeg)
+        run: |
+          cd OpenMinis
+          ./deps/build_ffmpeg.sh
+      
+      - name: Build native dependencies (iSH)
+        run: |
+          cd OpenMinis
+          ./deps/build_ish.sh
+      
+      - name: Prepare Alpine rootfs
+        run: |
+          cd OpenMinis
+          ./deps/prepare_alpine_rootfs.sh
+      
+      - name: Build rclone for iOS
+        run: |
+          cd OpenMinis
+          ./deps/build_rclone_ios.sh
+      
+      - name: Copy ProviderCustomization template
+        run: |
+          cd OpenMinis/src/ios/Configs
+          cp ProviderCustomization.xcconfig.example ProviderCustomization.xcconfig
+      
+      - name: Build IPA with xcodebuild
+        run: |
+          cd OpenMinis/src/ios
+          xcodebuild -project Minis.xcodeproj \
+            -scheme Minis \
+            -configuration ${{ env.BUILD_CONFIG }} \
+            -destination 'generic/platform=iOS' \
+            -archivePath ../build/Minis.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            clean archive
+      
+      - name: Export IPA from archive
+        run: |
+          cd OpenMinis/src/ios
+          cat > ExportOptions.plist << 'EOF'
+  <?xml version="1.0" encoding="UTF-8"?>
+  <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+  <plist version="1.0">
+  <dict>
+      <key>method</key>
+      <string>ad-hoc</string>
+      <key>compileBitcode</key>
+      <false/>
+      <key>stripSwiftSymbols</key>
+      <true/>
+      <key>thinning</key>
+      <string>&lt;none&gt;</string>
+  </dict>
+  </plist>
+  EOF
+          xcodebuild -exportArchive \
+            -archivePath ../build/Minis.xcarchive \
+            -exportPath ../build/ipa \
+            -exportOptionsPlist ExportOptions.plist
+      
+      - name: Find and prepare IPA for TrollStore signing
+        run: |
+          cd OpenMinis/src/ios
+          IPA_PATH=$(find ../build/ipa -name "*.ipa" | head -1)
+          echo "IPA_PATH=$IPA_PATH" >> $GITHUB_ENV
+          if [ -z "$IPA_PATH" ]; then
+            echo "No IPA found!"
+            exit 1
+          fi
+          echo "Found IPA: $IPA_PATH"
+      
+      - name: Install ldid for permanent signing
+        run: |
+          brew install ldid
+      
+      - name: Extract and resign IPA for TrollStore
+        run: |
+          cd OpenMinis/src/ios
+          IPA_PATH="${{ env.IPA_PATH }}"
+          
+          WORK_DIR=$(mktemp -d)
+          cd "$WORK_DIR"
+          
+          unzip -q "$IPA_PATH"
+          
+          APP_PATH=$(find . -name "*.app" -type d | head -1)
+          if [ -z "$APP_PATH" ]; then
+            echo "No .app found in IPA"
+            exit 1
+          fi
+          echo "App path: $APP_PATH"
+          
+          cat > trollstore.entitlements << 'ENTEOF'
+  <?xml version="1.0" encoding="UTF-8"?>
+  <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+  <plist version="1.0">
+  <dict>
+      <key>application-identifier</key>
+      <string>$(TeamIdentifier)$(CFBundleIdentifier)</string>
+      <key>com.apple.developer.team-identifier</key>
+      <string>$(TeamIdentifier)</string>
+      <key>get-task-allow</key>
+      <true/>
+      <key>platform-application</key>
+      <true/>
+      <key>com.apple.private.security.no-container</key>
+      <true/>
+      <key>com.apple.security.get-task-allow</key>
+      <true/>
+      <key>com.apple.security.cs.allow-jit</key>
+      <true/>
+      <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+      <true/>
+      <key>com.apple.security.cs.allow-dyld-environment-variables</key>
+      <true/>
+      <key>com.apple.security.cs.debugger</key>
+      <true/>
+      <key>run-unsigned-code</key>
+      <true/>
+      <key>task_for_pid-allow</key>
+      <true/>
+  </dict>
+  </plist>
+  ENTEOF
+          
+          codesign --remove-signature "$APP_PATH" 2>/dev/null || true
+          
+          find "$APP_PATH" -type f \( -perm +111 -o -name "*.dylib" -o -name "*.so" -o -name "*.framework/*" \) | while read -r file; do
+            if file "$file" | grep -q "Mach-O"; then
+              ldid -S trollstore.entitlements "$file" 2>/dev/null || codesign -f -s - --entitlements trollstore.entitlements "$file" 2>/dev/null || true
+            fi
+          done
+          
+          EXECUTABLE=$(basename "$APP_PATH" .app)
+          ldid -S trollstore.entitlements "$APP_PATH/$EXECUTABLE" 2>/dev/null || codesign -f -s - --entitlements trollstore.entitlements "$APP_PATH/$EXECUTABLE" 2>/dev/null || true
+          
+          OUTPUT_IPA="Minis-ModKit-TrollStore-${MIN_IOS_VERSION}.ipa"
+          zip -qr "$OUTPUT_IPA" Payload
+          
+          cp "$OUTPUT_IPA" "${GITHUB_WORKSPACE}/OpenMinis/src/ios/build/ipa/"
+          
+          echo "SIGNED_IPA=${GITHUB_WORKSPACE}/OpenMinis/src/ios/build/ipa/$OUTPUT_IPA" >> $GITHUB_ENV
+          echo "Created signed IPA: $OUTPUT_IPA"
+      
+      - name: Verify IPA
+        run: |
+          IPA="${{ env.SIGNED_IPA }}"
+          if [ -f "$IPA" ]; then
+            echo "IPA size: $(ls -lh "$IPA" | awk '{print $5}')"
+            unzip -l "$IPA" | head -20
+          else
+            echo "Signed IPA not found at $IPA"
+            exit 1
+          fi
+      
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Minis-ModKit-TrollStore-IPA
+          path: |
+            OpenMinis/src/ios/build/ipa/Minis-ModKit-TrollStore-*.ipa
+          retention-days: 30
+      
+      - name: Create Release
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: minis-mod-kit-${{ env.MIN_IOS_VERSION }}-${{ github.run_number }}
+          name: Minis Mod Kit TrollStore IPA (iOS ${{ env.MIN_IOS_VERSION }}+)
+          body: |
+            Minis Mod Kit built for TrollStore installation.
+            
+            **Compatibility:**
+            - iOS ${{ env.MIN_IOS_VERSION }} - 17.0
+            - iPhone 15 Pro (iOS 17.0)
+            - TrollStore / TrollStore 2 / Misaka
+            
+            **Features included:**
+            - Dynamic Injector (FuckDynamicInjector)
+            - KFD Trustcache bypass
+            - Host Access (file system access)
+            - Hook Compiler
+            - Reverse Toolchain (r2, binutils, file_query)
+            - MITM Proxy
+            - Persona Injection
+            - Stealth JS
+            - Relay Quota
+            - Cloud Backup
+            - Live Activity
+            - Decryptor
+            - Sideload Toolkit
+            - Branding
+            - GitHub Connection
+            - Terminal
+            - Context Window
+            
+            **Installation:**
+            1. Download the IPA
+            2. Install via TrollStore / TrollStore 2 / Misaka / SideStore
+            3. Grant required permissions on first launch
+          files: |
+            OpenMinis/src/ios/build/ipa/Minis-ModKit-TrollStore-*.ipa
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
