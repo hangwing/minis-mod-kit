@@ -1,0 +1,162 @@
+name: build
+
+# 默认不自动跑（改成只能手动触发）。想编的时候到 Actions 页面点 "Run workflow"，
+# 或者把下面 workflow_dispatch 之外的触发条件取消注释。
+#
+# 上游 native 依赖不随仓库分发，必须先编：LAME → FFmpeg → iSH → rootfs → rclone。
+# 每个依赖单独一个 step，失败时自动把该脚本日志尾部提交进 build-report.md。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  LOGDIR: ${{ github.workspace }}/logs
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: kit
+          fetch-depth: 0
+
+      - name: Checkout upstream
+        run: |
+          git clone --depth 1 --recurse-submodules --shallow-submodules \
+            https://github.com/OpenMinis/OpenMinis.git upstream
+          cd upstream && git log -1 --format='upstream %h %ci'
+          echo "SUBMODULES:"; git submodule status || true
+
+      - name: Toolchain
+        run: |
+          set -x
+          mkdir -p "$LOGDIR"
+          brew install ninja llvm libarchive pkg-config go 2>&1 | tee "$LOGDIR/brew.log" | tail -5
+          pip3 install --break-system-packages meson 2>&1 | tail -3 || pip3 install meson 2>&1 | tail -3 || true
+          xcodebuild -downloadComponent MetalToolchain 2>&1 | tail -3 || true
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          xcodebuild -version
+          go version || true
+          meson --version || true
+          xcrun -sdk iphoneos metal --version || true
+          cd upstream
+          cp -v src/ios/Configs/ProviderCustomization.xcconfig.example \
+                src/ios/Configs/ProviderCustomization.xcconfig || true
+
+      - name: Dep 1/5 LAME
+        run: |
+          set -o pipefail
+          cd upstream && ./deps/build_lame.sh 2>&1 | tee "$LOGDIR/lame.log" | tail -20
+          ls -l deps/lame-build/lib/libmp3lame.a
+
+      - name: Dep 2/5 FFmpeg
+        run: |
+          set -o pipefail
+          cd upstream && ./deps/build_ffmpeg.sh 2>&1 | tee "$LOGDIR/ffmpeg.log" | tail -30
+          ls -l deps/frameworks | head
+
+      - name: Dep 3/5 iSH
+        run: |
+          set -o pipefail
+          cd upstream && ./deps/build_ish.sh 2>&1 | tee "$LOGDIR/ish.log" | tail -30
+          ls -l deps/libs | head
+
+      - name: Dep 4/5 Alpine rootfs
+        run: |
+          set -o pipefail
+          cd upstream && ./deps/prepare_alpine_rootfs.sh 2>&1 | tee "$LOGDIR/rootfs.log" | tail -30
+          ls -lh deps/resources/alpine-rootfs.zip
+
+      - name: Dep 5/5 rclone
+        run: |
+          set -o pipefail
+          cd upstream && ./deps/build_rclone_ios.sh 2>&1 | tee "$LOGDIR/rclone.log" | tail -30
+          ls -l deps/frameworks | grep -i rclone
+
+      - name: Integrate features
+        run: |
+          python3 kit/build/integrate.py \
+            --upstream "$GITHUB_WORKSPACE/upstream" \
+            --repo "$GITHUB_WORKSPACE/kit"
+          find upstream/src/ios/Terminal/Reverse -type f | head -30
+          grep -n "minis-mod-kit" upstream/src/ios/Agent/Chat/AIChatViewModel+ToolDefinitions.swift || true
+          grep -n "minis-mod-kit" upstream/src/ios/Agent/Chat/AIChatViewModel+ConcurrentTools.swift || true
+
+      - name: Build app
+        run: |
+          set -o pipefail
+          cd upstream/src/ios
+          xcodebuild \
+            -project Minis.xcodeproj \
+            -scheme Minis \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$GITHUB_WORKSPACE/dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee "$GITHUB_WORKSPACE/build.log" | tail -80
+
+      - name: Package IPA
+        run: |
+          APP=$(find "$GITHUB_WORKSPACE/dd/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' | head -1)
+          echo "app=$APP"
+          mkdir -p "$GITHUB_WORKSPACE/out/Payload"
+          cp -R "$APP" "$GITHUB_WORKSPACE/out/Payload/"
+          cd "$GITHUB_WORKSPACE/out"
+          zip -qry "$GITHUB_WORKSPACE/Minis-modded-unsigned.ipa" Payload
+          ls -lh "$GITHUB_WORKSPACE/Minis-modded-unsigned.ipa"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Minis-modded-unsigned
+          path: Minis-modded-unsigned.ipa
+          retention-days: 14
+
+      - name: Report success
+        if: success()
+        run: |
+          {
+            echo "# 构建成功 $(date -u)"
+            echo
+            echo "- 上游: $(cd upstream && git log -1 --format='%h %ci')"
+            echo "- 产物: Actions artifact \`Minis-modded-unsigned\`"
+            echo "- 大小: $(ls -lh "$GITHUB_WORKSPACE/Minis-modded-unsigned.ipa" | awk '{print $5}')"
+            echo "- 集成文件: $(find upstream/src/ios/Terminal/Reverse -type f | wc -l | tr -d ' ') 个"
+          } > kit/build-report.md
+          cd kit && git config user.name ci-builder && git config user.email actions@users.noreply.github.com
+          git add build-report.md && git commit -m "ci: 构建成功" || true
+          git push || true
+
+      - name: Report failure
+        if: failure()
+        run: |
+          {
+            echo "# 构建失败 $(date -u)"
+            echo
+            echo "- 上游: $(cd upstream 2>/dev/null && git log -1 --format='%h %ci' || echo '?')"
+            echo "- 失败 step: 见 Actions 页面标红的那一步"
+            echo
+            for f in lame ffmpeg ish rootfs rclone brew; do
+              if [ -f "$LOGDIR/$f.log" ]; then
+                echo "## $f.log（尾部 60 行）"
+                echo '```'
+                tail -60 "$LOGDIR/$f.log"
+                echo '```'
+              fi
+            done
+            if [ -f "$GITHUB_WORKSPACE/build.log" ]; then
+              echo "## xcodebuild.log（错误摘要）"
+              echo '```'
+              grep -E "error:|fatal error:" "$GITHUB_WORKSPACE/build.log" | head -60
+              echo '```'
+            fi
+          } > kit/build-report.md
+          cd kit && git config user.name ci-builder && git config user.email actions@users.noreply.github.com
+          git add build-report.md && git commit -m "ci: 构建失败报告" || true
+          git push || true
