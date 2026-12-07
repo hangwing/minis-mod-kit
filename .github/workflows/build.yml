@@ -19,15 +19,14 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 300
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.2.2
         with:
           path: kit
           fetch-depth: 0
 
       - name: Checkout upstream
         run: |
-          git clone --depth 1 --recurse-submodules --shallow-submodules \
-            https://github.com/OpenMinis/OpenMinis.git upstream
+          git clone --depth 1 --recurse-submodules --shallow-submodules             https://github.com/OpenMinis/OpenMinis.git upstream
           cd upstream && git log -1 --format='upstream %h %ci'
           echo "SUBMODULES:"; git submodule status || true
 
@@ -45,8 +44,7 @@ jobs:
           meson --version || true
           xcrun -sdk iphoneos metal --version || true
           cd upstream
-          cp -v src/ios/Configs/ProviderCustomization.xcconfig.example \
-                src/ios/Configs/ProviderCustomization.xcconfig || true
+          cp -v src/ios/Configs/ProviderCustomization.xcconfig.example                 src/ios/Configs/ProviderCustomization.xcconfig || true
 
       - name: Dep 1/5 LAME
         run: |
@@ -80,9 +78,7 @@ jobs:
 
       - name: Integrate features
         run: |
-          python3 kit/build/integrate.py \
-            --upstream "$GITHUB_WORKSPACE/upstream" \
-            --repo "$GITHUB_WORKSPACE/kit"
+          python3 kit/build/integrate.py             --upstream "$GITHUB_WORKSPACE/upstream"             --repo "$GITHUB_WORKSPACE/kit"
           find upstream/src/ios/Terminal/Reverse -type f | head -30
           grep -n "minis-mod-kit" upstream/src/ios/Agent/Chat/AIChatViewModel+ToolDefinitions.swift || true
           grep -n "minis-mod-kit" upstream/src/ios/Agent/Chat/AIChatViewModel+ConcurrentTools.swift || true
@@ -91,15 +87,7 @@ jobs:
         run: |
           set -o pipefail
           cd upstream/src/ios
-          xcodebuild \
-            -project Minis.xcodeproj \
-            -scheme Minis \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath "$GITHUB_WORKSPACE/dd" \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build 2>&1 | tee "$GITHUB_WORKSPACE/build.log" | tail -80
+          xcodebuild             -project Minis.xcodeproj             -scheme Minis             -configuration Release             -sdk iphoneos             -destination 'generic/platform=iOS'             -derivedDataPath "$GITHUB_WORKSPACE/dd"             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""             build 2>&1 | tee "$GITHUB_WORKSPACE/build.log" | tail -80
 
       - name: Package IPA
         run: |
@@ -112,7 +100,7 @@ jobs:
           ls -lh "$GITHUB_WORKSPACE/Minis-modded-unsigned.ipa"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.3.0
         with:
           name: Minis-modded-unsigned
           path: Minis-modded-unsigned.ipa
