@@ -19,7 +19,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 300
     steps:
-      - uses: actions/checkout@v4.2.2
+      - uses: actions/checkout@v4.2.3
         with:
           path: kit
           fetch-depth: 0
